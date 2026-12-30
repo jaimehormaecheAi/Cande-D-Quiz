@@ -150,6 +150,9 @@
   .opts.view .opt{cursor:default}
   .connBar{position:fixed;top:0;left:0;right:0;z-index:60;background:var(--bad);color:#2b0505;font-weight:800;text-align:center;padding:8px}
   .connBar[hidden]{display:none}
+  .vetoBox{margin-top:12px}
+  .vetoBox .bigBtn{position:sticky;bottom:10px;margin-top:4px}
+  .passCard.mini{padding:12px} .passCard.mini .emoji{display:none} .passCard.mini .who{font-size:1.2rem} .passCard.mini p{margin:2px 0} .passCard.mini .countNum{font-size:2.6rem}
 </style>
 </head>
 <body>
@@ -18019,13 +18022,14 @@ document.addEventListener("click",function(ev){
    El móvil del anfitrión lleva la partida: reparte preguntas, corrige y publica el estado.
    Los demás leen ese estado y envían su respuesta. */
 var MAX_ONLINE=16, ROOM_TTL=12*3600*1000, COUNTDOWN=3000, GRACE=1200, REWARD_WAIT=25000;
+var VETO_TIME=8000, VETO_UI=1000, VETO_CLOSE=500, VETO_FREE=3; /* con vetos: 8 s antes de cada pregunta, salvo en las 3 últimas */
 var ON={
   uid:null, db:null, ref:null, code:null, isHost:false, hostUid:null,
   me:{name:"",emoji:EMOJIS[0]}, players:{}, V:null, offset:0,
   key:"", orders:{}, mine:{}, sel:{to:null,punish:null}, rewarded:{},
-  subs:[], hostSubs:[], answers:{}, warn:"", busy:false, connected:true, invite:""
+  subs:[], hostSubs:[], answers:{}, vetoes:{}, veto:{qid:"",open:false,sel:[],sent:0,err:""}, warn:"", busy:false, connected:true, invite:""
 };
-S.online=false; S.auto=0; S.hostPlays=true;
+S.online=false; S.auto=0; S.hostPlays=true; S.veto=false; S.vetoN=2;
 
 function load(k){ try{return JSON.parse(localStorage.getItem(k))}catch(e){return null} }
 function store(k,v){ try{ if(v===null) localStorage.removeItem(k); else localStorage.setItem(k,JSON.stringify(v)); }catch(e){} }
@@ -18106,6 +18110,10 @@ function onlineSetupHtml(){
   h+='<h2 class="sec">Online</h2><div class="chips">'
     +'<button class="chip '+(S.hostPlays?"on":"off")+'" data-on="hostPlays">'+(S.hostPlays?"🙋 Yo también juego":"📺 Solo pantalla, yo no juego")+'</button>'
     +'<button class="chip on" data-on="auto">'+(S.auto?"⏩ Siguiente pregunta sola a los "+S.auto+" s":"✋ Siguiente pregunta cuando yo diga")+'</button></div>';
+  h+='<h2 class="sec">Vetos <span class="hint">vetar a alguien le deja sin responder una pregunta</span></h2><div class="chips"><button class="chip '+(S.veto?"on":"off")+'" data-on="veto" aria-pressed="'+S.veto+'">'+(S.veto?"🚫 Con vetos":"🚫 Sin vetos")+'</button></div>';
+  if(S.veto) h+='<div class="panel" style="margin-top:12px"><div class="settingLabel">🚫 Vetos por jugador en toda la partida</div><div class="stepper">'
+    +'<button class="stepBtn" data-on="vetoN" data-v="-1" aria-label="Menos vetos">−</button><div class="val">'+S.vetoN+'</div><button class="stepBtn" data-on="vetoN" data-v="1" aria-label="Más vetos">+</button></div>'
+    +'<p class="note">Cada jugador vetado gasta un veto. En las '+VETO_FREE+' últimas preguntas no se puede vetar.</p></div>';
   return h;
 }
 
@@ -18191,7 +18199,7 @@ function listen(){
       ["points","received","sent","timeouts","bestStreak"].forEach(function(k){p[k]=num(p[k])});
       ["ok","tried"].forEach(function(k){ var o=p[k]||{}; p[k]={media:num(o.media),alta:num(o.alta),muyalta:num(o.muyalta)}; });
       return p; });
-    ON.V=v; S.players=v.players; S.mode=v.mode==="ebrio"?"ebrio":"sobrio"; S.time=num(v.time)||20;
+    v.vetoed=v.vetoed||[]; ON.V=v; S.players=v.players; S.mode=v.mode==="ebrio"?"ebrio":"sobrio"; S.time=num(v.time)||20;
     renderOnline();
   });
   sub(ON.db.ref(".info/connected"),function(s){
@@ -18237,7 +18245,7 @@ function restoreHost(code){
   else { S.phase="lobby"; S.players=[]; }
 }
 function saveHost(){
-  var o={}; ["mode","time","numQ","themes","diffs","punish","auto","hostPlays","phase","players","deck","qIndex","qid","opts","startAt","results","rewards","sentList","absent","nextAt","rewardBy"]
+  var o={}; ["mode","time","numQ","themes","diffs","punish","auto","hostPlays","phase","players","deck","qIndex","qid","opts","startAt","results","rewards","sentList","absent","nextAt","rewardBy","veto","vetoN","vetoUsed","vetoOpen","vetoed"]
     .forEach(function(k){ if(S[k]!==undefined) o[k]=S[k]; });
   store("cdq-host",{code:ON.code,S:o});
 }
@@ -18246,8 +18254,12 @@ function publish(){
   if(S.phase==="question"||S.phase==="reveal"){
     var q=currentQ();
     v.qid=S.qid; v.th=q[0]; v.df=q[1]; v.text=q[2]; v.opts=S.opts.map(function(o){return o.text}); v.startAt=S.startAt;
+    v.vetoed=S.vetoed||[];
   }
-  if(S.phase==="question") v.answered=Object.keys(ON.answers).length;
+  if(S.phase==="question") {
+    v.answered=Object.keys(ON.answers).filter(function(u){return !isVetoed(u)}).length;
+    if(S.veto){ v.veto={open:!!S.vetoOpen,left:{}}; S.players.forEach(function(p){ v.veto.left[p.uid]=vetoLeft(p.uid); }); }
+  }
   if(S.phase==="reveal"){
     v.correct=currentQ()[3];
     v.results=S.results.map(function(r){
@@ -18259,6 +18271,22 @@ function publish(){
   ON.V=v; saveHost();
   ON.ref.child("state").set(JSON.stringify(v)).catch(function(e){ console.error(e); });
   renderOnline();
+}
+function vetoLeft(u){ return Math.max(0,S.vetoN-num((S.vetoUsed||{})[u])); }
+function isVetoed(u){ return (S.vetoed||[]).indexOf(u)>=0; }
+/* Los vetos solo los lee el anfitrión: al resto le llega quién no puede responder, nunca quién lo ha vetado */
+function closeVeto(){
+  var out={};
+  S.vetoOpen=false; if(!S.vetoUsed) S.vetoUsed={};
+  Object.keys(ON.vetoes).forEach(function(u){
+    var me=S.players.filter(function(p){return p.uid===u && !p.gone})[0]; if(!me) return;
+    var seen={}, list=String((ON.vetoes[u]||{}).to||"").split(",").filter(function(i){
+      var p=/^\d+$/.test(i)&&S.players[+i]; if(!p || p.gone || p.uid===u || seen[i]) return false; return (seen[i]=true);
+    }).slice(0,vetoLeft(u));
+    S.vetoUsed[u]=num(S.vetoUsed[u])+list.length;
+    list.forEach(function(i){ out[S.players[+i].uid]=1; });
+  });
+  S.vetoed=Object.keys(out); publish();
 }
 function activeUids(){ return Object.keys(ON.players).filter(function(u){return !ON.players[u].spec}); }
 function syncRoster(reset){
@@ -18274,14 +18302,15 @@ function syncRoster(reset){
 }
 function hostStart(){
   if(activeUids().filter(function(u){return ON.players[u].online}).length<2) return;
-  syncRoster(true); S.deck=buildDeck(); S.qIndex=0; hostQuestion();
+  syncRoster(true); S.deck=buildDeck(); S.qIndex=0; S.vetoUsed={}; hostQuestion();
 }
 function hostQuestion(){
   syncRoster(false);
   var q=currentQ();
   S.phase="question"; S.qid="q"+Date.now().toString(36); S.results=null; S.rewards=[]; S.sentList=[]; S.absent=[]; S.nextAt=0;
   S.opts=shuffle([{text:q[3],kind:-1},{text:q[4],kind:0},{text:q[5],kind:1},{text:q[6],kind:2}]);
-  S.startAt=serverNow()+COUNTDOWN;
+  S.vetoed=[]; S.vetoOpen=!!S.veto && S.qIndex<S.deck.length-VETO_FREE;
+  S.startAt=serverNow()+(S.vetoOpen?VETO_TIME:COUNTDOWN);
   watchAnswers(); publish();
 }
 function stopHostSubs(){ ON.hostSubs.forEach(function(f){f()}); ON.hostSubs=[]; }
@@ -18294,11 +18323,18 @@ function watchAnswers(){
     if(S.phase!=="question") return;
     ON.answers=s.val()||{}; publish();
   });
+  ON.vetoes={};
+  if(S.vetoOpen){
+    var r=ON.ref.child("rewards/"+S.qid+"v"), fn=function(s){ ON.vetoes=s.val()||{}; };
+    r.on("value",fn,function(){}); ON.hostSubs.push(function(){r.off("value",fn)});
+  }
 }
 function hostTick(now){
   if(S.phase==="question"){
-    var waiting=S.players.filter(function(p){ var l=ON.players[p.uid]; return !p.gone && l && l.online && !ON.answers[p.uid]; });
-    var some=Object.keys(ON.answers).length>0;
+    if(S.vetoOpen){ if(now<S.startAt-VETO_CLOSE) return; closeVeto(); }
+    var waiting=S.players.filter(function(p){ var l=ON.players[p.uid]; return !p.gone && !isVetoed(p.uid) && l && l.online && !ON.answers[p.uid]; });
+    var some=Object.keys(ON.answers).some(function(u){return !isVetoed(u)});
+    if(now>S.startAt && S.players.every(function(p){return p.gone||isVetoed(p.uid)})) some=true; /* todos vetados: nadie puede responder */
     if((some && !waiting.length) || now>S.startAt+S.time*1000+GRACE) hostFinish();
   } else if(S.phase==="reveal"){
     if(S.auto && S.rewards.length && now>S.rewardBy){ S.rewards=[]; S.nextAt=now+S.auto*1000; publish(); }
@@ -18308,7 +18344,7 @@ function hostTick(now){
 function hostFinish(){
   S.answers=[]; S.absent=[];
   S.players.forEach(function(p,i){
-    if(p.gone) return;
+    if(p.gone || isVetoed(p.uid)) return; /* vetado: ni puntos ni castigo */
     var a=ON.answers[p.uid], live=ON.players[p.uid];
     if(a){
       var o=S.opts[a.i]||S.opts[0];
@@ -18414,20 +18450,51 @@ function onlineHeader(v){
   var t=themeOf(v.th)||THEMES[0], d=diffOf(v.df)||DIFFS[0];
   return '<div class="topbar"><span class="pill">Pregunta '+num(v.qn)+' / '+num(v.total)+'</span><span class="pill diff-'+d.id+'">'+t.emoji+' '+t.name+' · '+d.emoji+' '+d.name+'</span></div>';
 }
+function vetoNotice(v){ return (v.vetoed||[]).length?'<div class="sentRow center">🚫 Hay alguien vetado en esta pregunta</div>':""; }
+function vetoState(v,now){
+  if(ON.veto.qid!==v.qid) ON.veto={qid:v.qid,open:false,sel:[],sent:0,err:""};
+  return v.veto&&v.veto.open&&now<v.startAt-VETO_UI ? "veto" : "";
+}
+function vetoBox(v,open){
+  if(!v.veto) return "";
+  if(!v.veto.open && num(v.qn)>num(v.total)-VETO_FREE) return '<p class="note">En las '+VETO_FREE+' últimas preguntas no hay vetos.</p>';
+  if(!iPlay()) return "";
+  var x=ON.veto, left=num((v.veto.left||{})[ON.uid]);
+  if(x.sent) return '<p class="note">🤫 Veto enviado. Nadie sabrá que has sido tú.</p>';
+  if(!open) return "";
+  if(!left) return '<p class="note">Ya no te quedan vetos.</p>';
+  if(!x.open) return '<button class="bigBtn" data-on="vetoOpen">🚫 Vetar (te quedan '+left+')</button>';
+  var h='<div class="panel vetoBox"><div class="settingLabel">¿A quién vetas? Te quedan '+left+'</div><div class="targetGrid">';
+  v.players.forEach(function(p,i){ if(p.uid===ON.uid||p.gone) return;
+    var on=x.sel.indexOf(i)>=0;
+    h+='<button class="targetBtn'+(on?" sel":"")+'" data-on="vetoTo" data-i="'+i+'" aria-pressed="'+on+'">'+p.emoji+' '+esc(p.name)+'</button>'; });
+  return h+'</div><button class="bigBtn" data-on="vetoSend"'+(x.sel.length?"":" disabled")+'>'+(x.sel.length>1?"Vetar a "+x.sel.length:"Vetar")+'</button><div class="warn" role="alert">'+esc(x.err)+'</div></div>';
+}
+function redrawVeto(){ ON.vetoDirty=true; renderOnline(); ON.vetoDirty=false; }
+function sendVeto(){
+  var v=ON.V, x=ON.veto;
+  if(!v || v.phase!=="question" || !x.sel.length || x.sent || vetoState(v,serverNow())!=="veto") return;
+  x.sent=1; x.err="";
+  ON.ref.child("rewards/"+v.qid+"v/"+ON.uid).set({to:x.sel.join(","),punish:"veto"}).catch(function(){
+    x.sent=0; x.err="No se ha podido enviar el veto."; if(ON.veto===x) redrawVeto();
+  });
+  redrawVeto();
+}
 function renderOnlineQuestion(){
   var v=ON.V, now=serverNow(), mine=ON.mine[v.qid], play=iPlay(), end=v.startAt+S.time*1000, step;
-  if(now<v.startAt) step="pre"; else if(!play) step="view"; else if(mine!==undefined) step="done"; else step=now<end?"ask":"late";
-  var key=v.qid+step, cnt=v.players.filter(function(p){return !p.gone}).length, ans=num(v.answered)+" de "+cnt+" han respondido";
-  if(ON.key===key){ var a=el("answered"); if(a) a.textContent=ans; return; }
-  var h=onlineHeader(v);
-  if(step==="pre"){
+  if(now<v.startAt) step="pre"+vetoState(v,now)+(v.vetoed.length?"x":""); else if(!play) step="view"; else if(v.vetoed.indexOf(ON.uid)>=0) step="vetoed"; else if(mine!==undefined) step="done"; else step=now<end?"ask":"late";
+  var key=v.qid+step, cnt=v.players.filter(function(p){return !p.gone&&v.vetoed.indexOf(p.uid)<0}).length, ans=num(v.answered)+" de "+cnt+" han respondido";
+  if(ON.key===key && !ON.vetoDirty){ var a=el("answered"); if(a) a.textContent=ans; return; }
+  var h=onlineHeader(v), pre=step.slice(0,3)==="pre", look=step==="view"||step==="vetoed";
+  if(!pre) h+=step==="vetoed"?'<div class="forYou">🚫 Te han vetado: esta pregunta no la puedes responder</div>':vetoNotice(v);
+  if(pre){
     var d=diffOf(v.df)||DIFFS[0], t=themeOf(v.th)||THEMES[0];
-    h+='<div class="panel passCard"><div class="emoji">'+t.emoji+'</div><div class="who">'+t.name+'</div><p>Dificultad '+d.emoji+' '+d.name.toLowerCase()+'</p><div class="countNum" id="count"></div></div>';
+    h+='<div class="panel passCard'+(step==="preveto"&&ON.veto.open&&!ON.veto.sent?" mini":"")+'"><div class="emoji">'+t.emoji+'</div><div class="who">'+t.name+'</div><p>Dificultad '+d.emoji+' '+d.name.toLowerCase()+'</p><div class="countNum" id="count">'+Math.max(1,Math.ceil((v.startAt-now)/1000))+'</div></div>'+vetoNotice(v)+vetoBox(v,step==="preveto");
     /* si ha recargado la página, recupera lo que ya respondió */
-  } else if(step==="ask"||step==="view"){
+  } else if(step==="ask"||look){
     var ord=ON.orders[v.qid]||(ON.orders[v.qid]=step==="ask"?shuffle([0,1,2,3]):[0,1,2,3]);
     h+='<div class="qMeta"><span class="pill" id="answered">'+ans+'</span><span class="pill" id="secs"></span></div>'
-      +'<div class="timerWrap"><div class="timerBar" id="tbar"></div></div><div class="qText">'+esc(v.text)+'</div><div class="opts'+(step==="view"?" view":"")+'"'+(step==="ask"?' id="canAnswer"':'')+'>';
+      +'<div class="timerWrap"><div class="timerBar" id="tbar"></div></div><div class="qText">'+esc(v.text)+'</div><div class="opts'+(look?" view":"")+'"'+(step==="ask"?' id="canAnswer"':'')+'>';
     ord.forEach(function(oi,i){
       var tag=step==="ask"?"button":"div";
       h+='<'+tag+' class="opt c'+i+'"'+(step==="ask"?' data-on="answer" data-i="'+oi+'"':'')+'><span class="letter">'+"ABCD"[i]+'</span><span>'+esc(v.opts[oi])+'</span></'+tag+'>';
@@ -18439,7 +18506,7 @@ function renderOnlineQuestion(){
       +(step==="done"?'<p class="muted">Pusiste: <b>'+esc(v.opts[mine])+'</b></p>':'<p class="muted">Sin responder…</p>')+'<p class="muted" id="answered">'+ans+'</p></div>';
     if(step==="late") buzz(200);
   }
-  ON.lastSec=null; show(key,h);
+  ON.lastSec=null; show(key,h,ON.vetoDirty);
   if(step==="ask" && !ON.orders["chk"+v.qid]){
     ON.orders["chk"+v.qid]=1;
     ON.ref.child("answers/"+v.qid+"/"+ON.uid).once("value").then(function(s){
@@ -18458,7 +18525,7 @@ function renderOnlineReveal(){
   var v=ON.V, res=(v.results||[]).slice().sort(function(a,b){return num(b.points)-num(a.points)}), mineR=res.filter(function(r){return r.u===ON.uid})[0];
   var h=onlineHeader(v);
   h+='<div class="qText" style="font-size:1.15rem;margin:.2em 0 .7em">'+esc(v.text)+'</div>';
-  h+='<div class="correctBanner"><div class="lbl">Respuesta correcta</div><div class="ans">✅ '+esc(v.correct)+'</div></div>';
+  h+='<div class="correctBanner"><div class="lbl">Respuesta correcta</div><div class="ans">✅ '+esc(v.correct)+'</div></div>'+((v.vetoed||[]).length?'<div class="sentRow center">🚫 Había alguien vetado en esta pregunta</div>':'');
   var hits=(v.sent||[]).filter(function(x){return x.to===ON.uid});
   if(mineR && punishOf(mineR.punish)) h+='<div class="forYou">'+punishOf(mineR.punish).emoji+' Te toca: '+punishOf(mineR.punish).name+(num(mineR.mult)>1?" ×"+num(mineR.mult):"")+'</div>';
   hits.forEach(function(x){ var p=punishOf(x.punish); if(p) h+='<div class="forYou">'+p.emoji+' '+tagOf(x.from)+' te manda: '+p.name+(num(x.mult)>1?" ×"+num(x.mult):"")+'</div>'; });
@@ -18534,6 +18601,15 @@ document.addEventListener("click",function(ev){
     if(navigator.share) navigator.share({title:"Cande D-Quiz",text:"Entra en mi sala de Cande D-Quiz: "+ON.code,url:url}).catch(function(){});
     else if(navigator.clipboard) navigator.clipboard.writeText(url).then(function(){ var s=el("shareBtn"); if(s) s.textContent="✅ Enlace copiado"; }).catch(function(){});
   }
+  else if(a==="veto"){ S.veto=!S.veto; renderSetup(true); }
+  else if(a==="vetoN"){ S.vetoN=Math.min(20,Math.max(1,S.vetoN+ +b.dataset.v)); renderSetup(true); }
+  else if(a==="vetoOpen"){ ON.veto.open=true; redrawVeto(); }
+  else if(a==="vetoTo"){
+    var vi=+b.dataset.i, vs=ON.veto.sel, vp=vs.indexOf(vi), vl=num(((ON.V.veto||{}).left||{})[ON.uid]);
+    if(vp>=0) vs.splice(vp,1); else { if(vs.length>=vl) vs.shift(); vs.push(vi); }
+    redrawVeto();
+  }
+  else if(a==="vetoSend") sendVeto();
   else if(a==="answer") sendAnswer(+b.dataset.i);
   else if(a==="rwTo"){ ON.sel.to=b.dataset.u; renderOnline(); }
   else if(a==="rwPun"){ ON.sel.punish=b.dataset.v; renderOnline(); }
